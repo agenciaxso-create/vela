@@ -89,12 +89,13 @@ export function Terminal({ initial }: { initial: Desk }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [motor, setMotor] = useState(false);
   const [liveOn, setLiveOn] = useState(false);
-  const [testnet, setTestnet] = useState(true);
+  const [testnet, setTestnet] = useState(false);
   const [mainnetAck, setMainnetAck] = useState(false);
   const [maxNotional, setMaxNotional] = useState(100);
   const [agentKey, setAgentKey] = useState("");
-  const [remember, setRemember] = useState(false);
-  const [walletOpen, setWalletOpen] = useState(false);
+  const [remember, setRemember] = useState(true);
+  const [walletOpen, setWalletOpen] = useState(true);
+  const [canWallet, setCanWallet] = useState(false);
   const [linked, setLinked] = useState<LiveAccount | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const ticking = useRef(false);
@@ -107,15 +108,46 @@ export function Terminal({ initial }: { initial: Desk }) {
   }, []);
 
   useEffect(() => {
-    const saved = sessionStorage.getItem("vela-agent");
-    if (saved && /^0x[a-fA-F0-9]{64}$/.test(saved)) {
-      setAgentKey(saved);
-      setRemember(true);
-      setWalletOpen(true);
-    }
-    if (sessionStorage.getItem("vela-testnet") === "0") setTestnet(false);
+    void import("@/lib/hl/trade").then((mod) => setCanWallet(mod.hasInjectedWallet()));
+    const net = sessionStorage.getItem("vela-testnet") === "1";
+    if (net) setTestnet(true);
+    if (sessionStorage.getItem("vela-ack") === "1") setMainnetAck(true);
     const cap = Number(sessionStorage.getItem("vela-cap"));
     if (cap >= 10 && cap <= 5000) setMaxNotional(cap);
+    const saved = sessionStorage.getItem("vela-agent");
+    if (!(saved && /^0x[a-fA-F0-9]{64}$/.test(saved))) return;
+    setAgentKey(saved);
+    setRemember(true);
+    let cancel = false;
+    setBusy("conta");
+    void (async () => {
+      try {
+        const { agentAddress } = await import("@/lib/hl/trade");
+        const account = await linkAccount({
+          data: { address: agentAddress(saved as `0x${string}`), testnet: net },
+        });
+        if (cancel) return;
+        if (!account.ok) {
+          setStatus(account.message);
+          return;
+        }
+        setLinked(account);
+        setWalletOpen(false);
+        setStatus(
+          account.warning ??
+            (net
+              ? `Agente salvo ligado à ${shortAddr(account.master)} na testnet.`
+              : `Conta real ${shortAddr(account.master)} · ${formatUsd(account.equity)}. Ligue buscar lucro para operar.`),
+        );
+      } catch (error) {
+        if (!cancel) setStatus(error instanceof Error ? error.message : "Não li a conta");
+      } finally {
+        if (!cancel) setBusy(null);
+      }
+    })();
+    return () => {
+      cancel = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -233,6 +265,11 @@ export function Terminal({ initial }: { initial: Desk }) {
         return;
       }
       setLinked(account);
+      if (!testnet && account.kind !== "agent") {
+        setLiveOn(false);
+        setStatus(account.warning ?? "Use um agente de API. A chave da conta também pode sacar.");
+        return;
+      }
       const stops = readStops();
       const planned = planAccount({
         equity: account.equity,
@@ -324,6 +361,42 @@ export function Terminal({ initial }: { initial: Desk }) {
     }
   };
 
+  const connectWallet = async () => {
+    setBusy("conta");
+    setTestnet(false);
+    setLiveOn(false);
+    try {
+      const { approveFromWallet, agentAddress } = await import("@/lib/hl/trade");
+      const approved = await approveFromWallet(false);
+      setAgentKey(approved.privateKey);
+      setRemember(true);
+      setMainnetAck(true);
+      sessionStorage.setItem("vela-agent", approved.privateKey);
+      sessionStorage.setItem("vela-testnet", "0");
+      sessionStorage.setItem("vela-ack", "1");
+      sessionStorage.setItem("vela-cap", String(maxNotional));
+      const account = await linkAccount({
+        data: { address: agentAddress(approved.privateKey), testnet: false },
+      });
+      if (!account.ok) {
+        setLinked(null);
+        setStatus(account.message);
+        return;
+      }
+      setLinked(account);
+      setWalletOpen(false);
+      setStatus(
+        account.equity <= 0
+          ? `Agente VELA ligado a ${shortAddr(account.master)}, mas o saldo de perpétuos está zerado. Deposite USDC na Hyperliquid para ele operar.`
+          : `Conta real ${shortAddr(account.master)} ligada · ${formatUsd(account.equity)}. Marque a confirmação e ligue buscar lucro. Teto de ${formatUsd(maxNotional)} por ordem.`,
+      );
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Não conectei a carteira");
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const openPositions = useMemo(() => desk.positions.filter((p) => p.closedAt == null), [desk.positions]);
 
   return (
@@ -332,7 +405,7 @@ export function Terminal({ initial }: { initial: Desk }) {
         <div>
           <p className="text-xs tracking-widest text-faint">HYPERLIQUID</p>
           <h1 className="text-2xl font-medium tracking-tight">VELA</h1>
-          <p className="text-sm text-muted">Sinais da mesa na sua conta. A chave do agente não sai deste aparelho.</p>
+          <p className="text-sm text-muted">A conta real opera pelos sinais. A chave do agente não sai deste aparelho e não saca.</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Stat label="Equity papel" value={formatUsd(desk.account.equity)} />
@@ -549,7 +622,7 @@ export function Terminal({ initial }: { initial: Desk }) {
           <Panel title="Sua conta" hint={linked ? (liveOn && motor ? "operando" : testnet ? "testnet" : "mainnet") : "desligada"}>
             <div className="space-y-3 px-3 py-3">
               <p className="text-sm text-muted">
-                Na Hyperliquid, abra API e crie um agente: ele só opera, não saca. Com o motor armado, a mesa manda entrada e saída pelos sinais — viés, funding, veto e stop — no saldo dessa conta.
+                Conecte a carteira da Hyperliquid. Ela assina um agente chamado VELA, que só envia ordem — não saca. Com “buscar lucro” ligado, o motor entra e sai pelo sinal (viés, funding, veto e stop), no saldo real, até o teto de cada ordem.
               </p>
               {linked ? (
                 <div className="space-y-2">
@@ -588,6 +661,7 @@ export function Terminal({ initial }: { initial: Desk }) {
                         checked={mainnetAck}
                         onChange={(e) => {
                           setMainnetAck(e.target.checked);
+                          sessionStorage.setItem("vela-ack", e.target.checked ? "1" : "0");
                           if (!e.target.checked) setLiveOn(false);
                         }}
                       />
@@ -602,13 +676,17 @@ export function Terminal({ initial }: { initial: Desk }) {
                       disabled={!testnet && !mainnetAck}
                       onChange={(e) => {
                         const next = e.target.checked;
+                        if (next && !testnet && linked?.kind !== "agent") {
+                          setStatus("Use um agente de API. A chave da conta também pode sacar.");
+                          return;
+                        }
                         setLiveOn(next);
                         if (!next) return;
                         setMotor(true);
                         void tick(true);
                       }}
                     />
-                    Operar esta conta com os sinais
+                    {testnet ? "Operar a conta de teste com os sinais" : "Buscar lucro com os sinais, no saldo real"}
                   </label>
                   <p className="text-xs text-faint">
                     O chat segue só no papel. Deixe esta tela aberta: em segundo plano o celular pausa a mesa. O histórico de ordens deste app é compartilhado e mostra o endereço do agente, nunca a chave.
@@ -620,6 +698,19 @@ export function Terminal({ initial }: { initial: Desk }) {
               </button>
               {walletOpen ? (
                 <div className="space-y-2">
+                  <button
+                    type="button"
+                    className="min-h-11 w-full rounded-md bg-accent px-4 text-sm font-medium text-accent-fg disabled:opacity-50"
+                    onClick={() => void connectWallet()}
+                    disabled={busy === "conta" || !canWallet}
+                  >
+                    {busy === "conta" ? "Conectando…" : "Conectar carteira · saldo real"}
+                  </button>
+                  <p className="text-xs text-faint">
+                    {canWallet
+                      ? "A carteira deste navegador assina o agente VELA. Ela não entrega a chave mestra e o agente não saca."
+                      : "Este navegador não tem carteira. No app da Hyperliquid, abra API, crie um agente e cole a chave abaixo. No celular, use o navegador da Rabby ou da MetaMask."}
+                  </p>
                   <input
                     type="password"
                     autoComplete="off"
@@ -663,7 +754,7 @@ export function Terminal({ initial }: { initial: Desk }) {
                     onClick={() => void loadAccount()}
                     disabled={busy === "conta"}
                   >
-                    {busy === "conta" ? "Lendo conta…" : "Ler conta"}
+                    {busy === "conta" ? "Lendo conta…" : testnet ? "Ler conta de teste" : "Ler conta real"}
                   </button>
                 </div>
               ) : null}

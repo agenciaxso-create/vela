@@ -1,5 +1,5 @@
 import { ExchangeClient, HttpTransport } from "@nktkas/hyperliquid";
-import { privateKeyToAccount } from "viem/accounts";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { roundPx, roundSz } from "@/lib/market/round";
 import type { LiveIntent } from "@/lib/market/types";
 
@@ -9,6 +9,109 @@ export function isAgentKey(value: string): value is `0x${string}` {
 
 export function agentAddress(privateKey: `0x${string}`): `0x${string}` {
   return privateKeyToAccount(privateKey).address;
+}
+
+type EthereumProvider = {
+  request: (args: { method: string; params?: unknown[] | Record<string, unknown> }) => Promise<unknown>;
+};
+
+function injectedProvider(): EthereumProvider | null {
+  if (typeof window === "undefined") return null;
+  const eth = (window as Window & { ethereum?: EthereumProvider }).ethereum;
+  if (!eth || typeof eth.request !== "function") return null;
+  return eth;
+}
+
+export function hasInjectedWallet(): boolean {
+  return injectedProvider() != null;
+}
+
+function walletMessage(error: unknown): string {
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  if (/4001|reject|denied|cancel|user denied/i.test(msg)) {
+    return "Você cancelou na carteira. Nenhuma ordem saiu.";
+  }
+  return msg || "A carteira não autorizou o agente.";
+}
+
+export async function approveFromWallet(testnet: boolean): Promise<{ privateKey: `0x${string}` }> {
+  const eth = injectedProvider();
+  if (!eth) {
+    throw new Error("Este navegador não tem carteira. No app da Hyperliquid, crie um agente em API e cole a chave aqui.");
+  }
+  let accounts: unknown;
+  try {
+    accounts = await eth.request({ method: "eth_requestAccounts" });
+  } catch (error) {
+    throw new Error(walletMessage(error));
+  }
+  const master = Array.isArray(accounts) ? String(accounts[0] ?? "") : "";
+  if (!/^0x[a-fA-F0-9]{40}$/.test(master)) {
+    throw new Error("A carteira não devolveu um endereço.");
+  }
+  const stored = typeof sessionStorage !== "undefined" ? sessionStorage.getItem("vela-agent") : null;
+  const privateKey = stored && isAgentKey(stored) ? stored : generatePrivateKey();
+  const agent = privateKeyToAccount(privateKey);
+  const wallet = {
+    getAddresses(): Promise<`0x${string}`[]> {
+      return Promise.resolve([master as `0x${string}`]);
+    },
+    async getChainId(): Promise<number> {
+      try {
+        const hex = await eth.request({ method: "eth_chainId" });
+        const id = typeof hex === "string" ? Number(hex) : 0;
+        return Number.isFinite(id) && id > 0 ? id : 42161;
+      } catch {
+        return 42161;
+      }
+    },
+    signTypedData(params: {
+      domain: Record<string, unknown>;
+      types: Record<string, unknown>;
+      primaryType: string;
+      message: Record<string, unknown>;
+    }): Promise<`0x${string}`> {
+      const types = { ...params.types };
+      delete types.EIP712Domain;
+      return eth
+        .request({
+          method: "eth_signTypedData_v4",
+          params: [
+            master,
+            JSON.stringify({
+              domain: params.domain,
+              types,
+              primaryType: params.primaryType,
+              message: params.message,
+            }),
+          ],
+        })
+        .then((sig) => {
+          if (typeof sig !== "string" || !/^0x[a-fA-F0-9]+$/.test(sig)) {
+            throw new Error("A carteira não assinou a autorização.");
+          }
+          return sig as `0x${string}`;
+        });
+    },
+  };
+  const exchange = new ExchangeClient({
+    transport: new HttpTransport({ isTestnet: testnet }),
+    wallet,
+  });
+  let result: { status?: string; response?: unknown };
+  try {
+    result = (await exchange.approveAgent({
+      agentAddress: agent.address,
+      agentName: "VELA",
+    })) as { status?: string; response?: unknown };
+  } catch (error) {
+    throw new Error(walletMessage(error));
+  }
+  if (result?.status === "err") {
+    const detail = typeof result.response === "string" ? result.response : "A Hyperliquid recusou o agente.";
+    throw new Error(detail);
+  }
+  return { privateKey };
 }
 
 function orderSummary(result: unknown): { ok: boolean; summary: string } {
