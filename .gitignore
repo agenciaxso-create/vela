@@ -1,0 +1,9 @@
+node_modules
+.vercel
+screenshots
+artifacts
+.grok
+dist
+*.log
+.env
+.env.*
