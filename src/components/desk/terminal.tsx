@@ -11,6 +11,7 @@ import {
   syncMarkets,
 } from "@/lib/desk/api";
 import { planAccount } from "@/lib/market/decide";
+import { normalizeAgentKey } from "@/lib/hl/key";
 import { formatPct, formatPx, formatUsd } from "@/lib/market/round";
 import type { Candle, Desk, LiveAccount, LiveBookPosition, LiveIntent, Side } from "@/lib/market/types";
 
@@ -99,6 +100,7 @@ export function Terminal({ initial }: { initial: Desk }) {
   const [linked, setLinked] = useState<LiveAccount | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const ticking = useRef(false);
+  const keyRef = useRef<HTMLInputElement>(null);
   const selected = desk.markets.find((m) => m.coin === coin) ?? desk.markets[0];
   const tech = selected ? desk.technicals[selected.coin] : undefined;
   const fund = selected ? desk.fundamentals[selected.coin] : undefined;
@@ -115,8 +117,9 @@ export function Terminal({ initial }: { initial: Desk }) {
     const cap = Number(sessionStorage.getItem("vela-cap"));
     if (cap >= 10 && cap <= 5000) setMaxNotional(cap);
     const saved = sessionStorage.getItem("vela-agent");
-    if (!(saved && /^0x[a-fA-F0-9]{64}$/.test(saved))) return;
-    setAgentKey(saved);
+    const parsed = saved ? normalizeAgentKey(saved) : null;
+    if (!parsed?.ok) return;
+    setAgentKey(parsed.key);
     setRemember(true);
     let cancel = false;
     setBusy("conta");
@@ -124,7 +127,7 @@ export function Terminal({ initial }: { initial: Desk }) {
       try {
         const { agentAddress } = await import("@/lib/hl/trade");
         const account = await linkAccount({
-          data: { address: agentAddress(saved as `0x${string}`), testnet: net },
+          data: { address: agentAddress(parsed.key), testnet: net },
         });
         if (cancel) return;
         if (!account.ok) {
@@ -185,7 +188,8 @@ export function Terminal({ initial }: { initial: Desk }) {
   }, [busy]);
 
   const relayLive = async (intents: LiveIntent[], armed: boolean) => {
-    if (!armed || !/^0x[a-fA-F0-9]{64}$/.test(agentKey) || intents.length === 0) return;
+    const parsed = normalizeAgentKey(agentKey);
+    if (!armed || !parsed.ok || intents.length === 0) return;
     if (!testnet && !mainnetAck) {
       setStatus("Mainnet bloqueada até você confirmar que o saldo é real.");
       return;
@@ -195,7 +199,7 @@ export function Terminal({ initial }: { initial: Desk }) {
       if (intent.action === "open" && intent.stop != null) writeStop(intent.coin, intent.side, intent.stop);
       try {
         const sent = await sendIntent({
-          privateKey: agentKey as `0x${string}`,
+          privateKey: parsed.key,
           testnet,
           intent,
           maxNotional,
@@ -246,8 +250,9 @@ export function Terminal({ initial }: { initial: Desk }) {
       setDesk((prev) => preferNewer(prev, res.desk));
       setStatus(res.note);
       if (!armed) return;
-      if (!/^0x[a-fA-F0-9]{64}$/.test(agentKey)) {
-        setStatus("Motor no papel. Cole a chave do agente para operar a conta.");
+      const parsed = normalizeAgentKey(agentKey);
+      if (!parsed.ok) {
+        setStatus(parsed.message);
         return;
       }
       if (!testnet && !mainnetAck) {
@@ -256,7 +261,7 @@ export function Terminal({ initial }: { initial: Desk }) {
       }
       const { agentAddress } = await import("@/lib/hl/trade");
       const account = await linkAccount({
-        data: { address: agentAddress(agentKey as `0x${string}`), testnet },
+        data: { address: agentAddress(parsed.key), testnet },
       });
       if (!account.ok) {
         setLinked(null);
@@ -327,32 +332,43 @@ export function Terminal({ initial }: { initial: Desk }) {
   };
 
   const loadAccount = async () => {
-    if (!/^0x[a-fA-F0-9]{64}$/.test(agentKey)) {
-      setStatus("A chave do agente precisa ter 64 hexadecimais, com 0x.");
+    const parsed = normalizeAgentKey(keyRef.current?.value ?? agentKey);
+    if (!parsed.ok) {
+      setStatus(parsed.message);
       return;
     }
+    setAgentKey(parsed.key);
     setBusy("conta");
     try {
       const { agentAddress } = await import("@/lib/hl/trade");
-      const address = agentAddress(agentKey as `0x${string}`);
-      if (remember) sessionStorage.setItem("vela-agent", agentKey);
+      const address = agentAddress(parsed.key);
+      if (remember) sessionStorage.setItem("vela-agent", parsed.key);
       else sessionStorage.removeItem("vela-agent");
-      sessionStorage.setItem("vela-testnet", testnet ? "1" : "0");
       sessionStorage.setItem("vela-cap", String(maxNotional));
-      const account = await linkAccount({ data: { address, testnet } });
+      let net = testnet;
+      let account = await linkAccount({ data: { address, testnet: net } });
+      if (!account.ok && /não está autorizado/i.test(account.message)) {
+        const alt = await linkAccount({ data: { address, testnet: !net } });
+        if (alt.ok) {
+          net = !net;
+          setTestnet(net);
+          account = alt;
+        }
+      }
+      sessionStorage.setItem("vela-testnet", net ? "1" : "0");
       if (!account.ok) {
         setLinked(null);
         setLiveOn(false);
-        setStatus(account.message);
+        setStatus(`${account.message} Endereço desta chave: ${shortAddr(address)}.`);
         return;
       }
       setLinked(account);
       setWalletOpen(false);
       setStatus(
         account.warning ??
-          (testnet
+          (net
             ? `Agente ligado à conta ${shortAddr(account.master)} na testnet.`
-            : `Agente ligado à conta ${shortAddr(account.master)} na mainnet.`),
+            : `Agente ${shortAddr(address)} ligado à conta ${shortAddr(account.master)}.`),
       );
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Não li a conta");
@@ -709,15 +725,21 @@ export function Terminal({ initial }: { initial: Desk }) {
                   <p className="text-xs text-faint">
                     {canWallet
                       ? "A carteira deste navegador assina o agente VELA. Ela não entrega a chave mestra e o agente não saca."
-                      : "Este navegador não tem carteira. No app da Hyperliquid, abra API, crie um agente e cole a chave abaixo. No celular, use o navegador da Rabby ou da MetaMask."}
+                      : "Neste celular não há carteira no navegador. Em Hyperliquid, abra More → API, gere o agente e cole aqui a chave secreta — não o endereço. Serve com ou sem 0x."}
                   </p>
                   <input
+                    ref={keyRef}
                     type="password"
                     autoComplete="off"
+                    autoCapitalize="off"
+                    autoCorrect="off"
                     spellCheck={false}
                     value={agentKey}
-                    onChange={(e) => setAgentKey(e.target.value.trim())}
-                    placeholder="0x chave privada do agente"
+                    onChange={(e) => {
+                      const parsed = normalizeAgentKey(e.target.value);
+                      setAgentKey(parsed.ok ? parsed.key : e.target.value);
+                    }}
+                    placeholder="chave privada do agente, com ou sem 0x"
                     className="h-11 w-full rounded-sm border border-line bg-bg px-3 font-mono text-sm"
                   />
                   <label className="flex min-h-11 items-center gap-2 text-sm text-muted">

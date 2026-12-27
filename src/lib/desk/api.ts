@@ -931,8 +931,8 @@ export const linkAccount = createServerFn({ method: "POST" })
       return {
         ok: false,
         message: data.testnet
-          ? "Essa chave não existe na testnet. Desmarque testnet se a conta for real."
-          : "Essa chave não existe na mainnet. Confira se colou o agente certo.",
+          ? "Esse agente não está autorizado na testnet. Confira More → API, ou desmarque testnet se a conta for real."
+          : "Esse agente não está autorizado na mainnet. Em More → API, o endereço derivado desta chave precisa aparecer como autorizado.",
       };
     }
     if (tag === "vault") {
@@ -965,7 +965,7 @@ export const linkAccount = createServerFn({ method: "POST" })
         if (mine) {
           agentName = mine.name ? String(mine.name).slice(0, 32) : null;
           const until = mine.validUntil == null ? null : Number(mine.validUntil);
-          expiresAt = until == null || !Number.isFinite(until) ? null : until < 1e12 ? until * 1000 : until;
+          expiresAt = until == null || !Number.isFinite(until) || until <= 0 ? null : until < 1e12 ? until * 1000 : until;
           if (expiresAt != null && expiresAt < Date.now()) {
             return { ok: false, message: "Este agente expirou. Crie outro em Hyperliquid → API." };
           }
